@@ -65,13 +65,21 @@ input{font-family:inherit}
 
 /* ---------- coach ---------- */
 #coach{position:relative; margin:0 12px; z-index:5;
-  background:var(--panel); backdrop-filter:blur(14px); -webkit-backdrop-filter:blur(14px);
+  background:var(--panel); backdrop-filter:blur(8px); -webkit-backdrop-filter:blur(8px);
   border:1px solid var(--line); border-radius:var(--r); padding:11px 13px 10px}
 #coachLine{font-size:15.5px; font-weight:600; line-height:1.45; min-height:22px}
 #coachMeta{font-size:11.5px; color:var(--dim); margin-top:3px; font-variant-numeric:tabular-nums}
 #coachTag{position:absolute; top:-9px; left:12px; font-size:10px; padding:2px 8px; border-radius:20px;
   background:rgba(255,255,255,.14); color:#dfe8e6; letter-spacing:.3px}
 #coachTag.ai{background:rgba(31,215,196,.22); color:var(--teal)}
+#coach.ready{border-color:rgba(31,215,196,.62); background:rgba(8,26,24,.86);
+  box-shadow:0 0 0 1px rgba(31,215,196,.28),0 10px 30px rgba(31,215,196,.16)}
+#coach.ready #coachLine{color:#eafffb}
+#coach.ready #coachTag{background:rgba(31,215,196,.28); color:#b9fff6}
+#shutter.ready{border-color:var(--teal); box-shadow:0 0 0 7px rgba(31,215,196,.16),0 0 26px rgba(31,215,196,.55)}
+#shutter.ready i{background:var(--teal); animation:pulse 1.5s ease-in-out infinite}
+@keyframes pulse{0%,100%{transform:scale(1)}50%{transform:scale(.9)}}
+#levelWrap.off{display:none}
 
 /* ---------- dock ---------- */
 #dock{position:fixed; left:0; right:0; bottom:0; z-index:6;
@@ -299,6 +307,18 @@ const LOOKS = [
   { id:'cine',  name:'سينما',  p:{ sat:1.06, contrast:1.12, lift:0.02, tone:{ s:[-0.030,-0.004,0.048], h:[0.045,0.012,-0.035] } } }
 ];
 
+/* Live preview shows the look through a GPU filter; the saved photo gets the
+   exact pixel maths in applyLook(). No per-pixel work in the preview loop. */
+const LOOK_CSS = {
+  clean:'none',
+  warm:'saturate(1.05) contrast(1.05) brightness(1.01) sepia(.14) hue-rotate(-8deg)',
+  cool:'saturate(.97) contrast(1.06) brightness(1.01) hue-rotate(8deg)',
+  fade:'saturate(.84) contrast(.9) brightness(1.06)',
+  mono:'grayscale(1) contrast(1.22) brightness(1.01)',
+  sepia:'sepia(.85) contrast(1.04) brightness(1.02)',
+  cine:'saturate(1.06) contrast(1.12) brightness(1.02)'
+};
+
 const QUALS = [
   { id:'sharpen', name:'Sharpen' },
   { id:'denoise', name:'Denoise' },
@@ -340,7 +360,7 @@ const S = {
 };
 
 const $ = s => document.querySelector(s);
-const stage = $('#stage'), sctx = stage.getContext('2d', { willReadFrequently:true });
+const stage = $('#stage'), sctx = stage.getContext('2d', { alpha:false, desynchronized:true });
 const video = document.createElement('video');
 video.playsInline = true; video.muted = true; video.setAttribute('playsinline','');
 video.setAttribute('webkit-playsinline','');
@@ -411,22 +431,25 @@ function srcRect(vw, vh, zoom){
   return { sx:(vw - sw) / 2, sy:(vh - sh) / 2, sw, sh };
 }
 
+/* The exact source rectangle the preview shows: cover-fit to the stage, centred,
+   with the zoom crop applied. Preview, capture and analysis all use this one
+   rectangle so what he sees is what he gets. */
+function previewCrop(vw, vh){
+  const cw = stage.width || 1, ch = stage.height || 1;
+  const base = srcRect(vw, vh, S.zoomHw ? 1 : Math.max(1, S.zoom || 1));
+  const target = cw / ch;
+  let sw = base.sw, sh = base.sh;
+  if (sw / sh > target) sw = sh * target; else sh = sw / target;
+  return { sx: base.sx + (base.sw - sw) / 2, sy: base.sy + (base.sh - sh) / 2, sw, sh };
+}
+
+/* preview: one drawImage per frame and nothing else */
 function render(){
   requestAnimationFrame(render);
   if (!S.stream || S.photoMode || !video.videoWidth) return;
-  const now = performance.now();
-  if (now - lastDraw < 52) return;
-  lastDraw = now;
-  const cw = stage.width, ch = stage.height, vw = video.videoWidth, vh = video.videoHeight;
-  const z = S.zoomHw ? 1 : S.zoom;
-  const r = srcRect(vw, vh, z);
-  const scale = Math.max(cw / r.sw, ch / r.sh);
-  const dw = r.sw * scale, dh = r.sh * scale;
-  sctx.drawImage(video, r.sx, r.sy, r.sw, r.sh, (cw - dw) / 2, (ch - dh) / 2, dw, dh);
-  const img = sctx.getImageData(0, 0, cw, ch);
-  applyLook(img.data, S.look);
-  sctx.putImageData(img, 0, 0);
-  if (++frameNo % 3 === 0) sizeStageVar();
+  const r = previewCrop(video.videoWidth, video.videoHeight);
+  sctx.drawImage(video, r.sx, r.sy, r.sw, r.sh, 0, 0, stage.width, stage.height);
+  if (++frameNo % 60 === 0) sizeStageVar();
 }
 
 function sizeStageVar(){
@@ -445,10 +468,13 @@ async function startCamera(){
   try {
     stopStream();
     S.photoMode = false; S.photoImg = null;
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio:false,
-      video:{ facingMode:{ ideal:S.facing }, width:{ ideal:1920 }, height:{ ideal:1080 } }
-    });
+    const stream = await Promise.race([
+      navigator.mediaDevices.getUserMedia({
+        audio:false,
+        video:{ facingMode:{ ideal:S.facing }, width:{ ideal:3840 }, height:{ ideal:2160 } }
+      }),
+      new Promise((_, rej) => setTimeout(() => rej({ name:'TimeoutError' }), 12000))
+    ]);
     S.stream = stream;
     video.srcObject = stream;
     await video.play().catch(() => {});
@@ -457,11 +483,13 @@ async function startCamera(){
       video.addEventListener('loadedmetadata', res, { once:true });
       setTimeout(res, 1500);
     });
+    if (!video.videoWidth) throw { name:'NotReadableError' };
     await probeZoom();
     $('#start').style.display = 'none';
     stage.classList.remove('idle');
     $('#shutter').disabled = false;
     $('#modeLabel').textContent = S.facing === 'environment' ? 'الكاميرا الخلفية' : 'الكاميرا الأمامية';
+    applyMirror();
     askOrientation();
     startLoops();
     render();
@@ -475,6 +503,8 @@ async function startCamera(){
       t = 'مش لاقي كاميرا على الجهاز ده.';
     else if (name === 'NotReadableError')
       t = 'الكاميرا مشغولة في تطبيق تاني. اقفل التطبيق التاني وجرّب.';
+    else if (name === 'TimeoutError')
+      t = 'الكاميرا مجاوبتش. يمكن المتصفح مستني إذن — من الإعدادات اسمح للكاميرا، أو صوّر من المعرض.';
     else
       t = 'مقدرتش أفتح الكاميرا. تقدر تصوّر من كاميرا الموبايل وتجيب الصورة من المعرض.';
     msg.textContent = t;
@@ -513,6 +543,14 @@ async function setZoom(v){
   }
 }
 
+/* Front camera preview is mirrored so it reads like a mirror; the canvas itself
+   is untouched, so the saved photo is the true, un-mirrored image. */
+function applyMirror(){
+  const m = (S.facing === 'user' && !S.photoMode);
+  stage.style.transform = m ? 'scaleX(-1)' : '';
+  stage.style.filter = S.photoMode ? 'none' : (LOOK_CSS[S.look] || 'none');
+}
+
 function flip(){
   S.facing = S.facing === 'environment' ? 'user' : 'environment';
   startCamera();
@@ -522,6 +560,9 @@ function flip(){
 function askOrientation(){
   const D = window.DeviceOrientationEvent;
   if (!D) return;
+  setTimeout(() => {
+    if (!S.hasTilt){ const lw = document.getElementById('levelWrap'); if (lw) lw.classList.add('off'); }
+  }, 4000);
   if (typeof D.requestPermission === 'function'){
     D.requestPermission().then(p => { if (p === 'granted') attachOrient(); }).catch(() => {});
   } else attachOrient();
@@ -542,6 +583,7 @@ function onOrient(e){
   else roll = (e.gamma || 0);
   S.tilt = Math.max(-45, Math.min(45, roll));
   S.hasTilt = true;
+  const lw = document.getElementById('levelWrap'); if (lw) lw.classList.remove('off');
   const line = $('#levelLine');
   line.style.transform = 'rotate(' + (-S.tilt).toFixed(1) + 'deg)';
   line.classList.toggle('on', Math.abs(S.tilt) < 1.2);
@@ -551,7 +593,7 @@ function onOrient(e){
 const A = document.createElement('canvas'); A.width = 160; A.height = 120;
 const actx = A.getContext('2d', { willReadFrequently:true });
 
-function drawSource(ctx, w, h, zoom){
+function drawSource(ctx, w, h){
   if (S.photoMode && S.photoImg){
     const im = S.photoImg;
     const s = Math.max(w / im.width, h / im.height);
@@ -560,7 +602,7 @@ function drawSource(ctx, w, h, zoom){
     return;
   }
   if (!video.videoWidth) return;
-  const r = srcRect(video.videoWidth, video.videoHeight, zoom == null ? 1 : zoom);
+  const r = previewCrop(video.videoWidth, video.videoHeight);
   ctx.drawImage(video, r.sx, r.sy, r.sw, r.sh, 0, 0, w, h);
 }
 
@@ -568,7 +610,7 @@ function analyse(){
   if (S.photoMode ? !S.photoImg : !video.videoWidth) return null;
   const W = A.width, H = A.height, n = W * H;
   actx.clearRect(0, 0, W, H);
-  drawSource(actx, W, H, S.zoomHw ? 1 : S.zoom);
+  drawSource(actx, W, H);
   const d = actx.getImageData(0, 0, W, H).data;
   const lum = new Float32Array(n);
   let sum = 0, sum2 = 0, clip = 0, crush = 0;
@@ -614,23 +656,26 @@ function analyse(){
 function pct(v){ return Math.round(v * 100) + '%'; }
 
 /* one line, one measurement, honest */
+/* go / no-go: one instruction when it is wrong, a plain green light when it is right */
 function coachLocal(a){
-  if (!a) return { line:'افتح الكاميرا الأول', meta:'—' };
+  if (!a) return { line:'افتح الكاميرا الأول', meta:'—', ok:false };
   const tilt = a.tilt == null ? 0 : Math.abs(a.tilt);
   const meta = [];
   meta.push('سطوع ' + Math.round(a.mean / 2.55) + '%');
   meta.push('تباين ' + Math.round(a.sd));
   if (a.tilt != null) meta.push('ميل ' + Math.round(tilt) + '°');
+  const m = meta.join(' · ');
+  const no = line => ({ line, meta:m, ok:false });
 
-  if (tilt > 4) return { line:'خلي الأفق مستوي', meta:meta.join(' · ') };
-  if (a.clip > 0.09) return { line:'في ضوء محروق، قلّل التعريض', meta:meta.join(' · ') };
-  if (a.mean < 52) return { line:'الصورة معتمة، زوّد التعريض', meta:meta.join(' · ') };
-  if (a.backlight > 26) return { line:'الضوء ورا الموضوع، غيّر مكانك', meta:meta.join(' · ') };
-  if (a.sd < 20) return { line:'الإضاءة مسطحة، دوّر على ضوء أقوى', meta:meta.join(' · ') };
-  if (a.edgeDensity < 0.012) return { line:'قرّب شوية، الموضوع بعيد', meta:meta.join(' · ') };
+  if (tilt > 4) return no('خلي الأفق مستوي');
+  if (a.clip > 0.09) return no('في ضوء محروق، قلّل التعريض');
+  if (a.mean < 52) return no('الصورة معتمة، زوّد التعريض');
+  if (a.backlight > 26) return no('الضوء ورا الموضوع، غيّر مكانك');
+  if (a.sd < 20) return no('الإضاءة مسطحة، دوّر على ضوء أقوى');
+  if (a.edgeDensity < 0.012) return no('قرّب شوية، الموضوع بعيد');
   const dc = Math.hypot(a.cx - 0.5, a.cy - 0.5);
-  if (dc < 0.075) return { line:'الموضوع في النص، حرّكه على خط التلت', meta:meta.join(' · ') };
-  return { line:'الكادر تمام، صوّر', meta:meta.join(' · ') };
+  if (dc > 0.34) return no('الموضوع بره الكادر، رجّعه في النص');
+  return { line:'الكادر تمام — صوّر دلوقتي', meta:m + ' · جاهز', ok:true };
 }
 
 /* ---------------------------------------------------------------- loops */
@@ -642,21 +687,28 @@ function startLoops(){
     if (S.busy) return;
     const a = analyse();
     const c = coachLocal(a);
-    if (!S.key || !aiOkRecent()) setCoach(c.line, c.meta, false);
+    if (!S.key || !aiOkRecent()) setCoach(c.line, c.meta, false, c.ok);
     S.lastAnalysis = a;
-  }, 2000);
+    const lw = document.getElementById('levelWrap');
+    if (lw) lw.classList.toggle('off', !S.hasTilt);
+  }, 1400);
   aiTimer = setInterval(() => { if (S.key && aiAllowed()) askAI(); }, AI.intervalMs);
   if (S.key && aiAllowed()) askAI();
 }
 let lastAiAt = 0;
 function aiOkRecent(){ return lastAiAt && (Date.now() - lastAiAt < AI.intervalMs * 2.2); }
 
-function setCoach(line, meta, isAi){
+let okStreak = 0;
+function setCoach(line, meta, isAi, ok){
   $('#coachLine').textContent = line;
   $('#coachMeta').textContent = meta;
   const tag = $('#coachTag');
   tag.textContent = isAi ? 'Gemini' : 'تحليل محلي';
   tag.classList.toggle('ai', !!isAi);
+  okStreak = ok ? okStreak + 1 : 0;
+  const ready = okStreak >= 2;
+  $('#coach').classList.toggle('ready', ready);
+  $('#shutter').classList.toggle('ready', ready);
 }
 
 function frameBase64(){
@@ -670,7 +722,7 @@ function frameBase64(){
   const x = c.getContext('2d');
   if (S.photoMode) x.drawImage(S.photoImg, 0, 0, c.width, c.height);
   else {
-    const r = srcRect(vw, vh, S.zoomHw ? 1 : S.zoom);
+    const r = previewCrop(vw, vh);
     x.drawImage(im, r.sx, r.sy, r.sw, r.sh, 0, 0, c.width, c.height);
   }
   return c.toDataURL('image/jpeg', AI.quality).split(',')[1];
@@ -717,7 +769,8 @@ async function askAI(){
     const out = m ? JSON.parse(m[0]) : { coach:txt.trim(), meta:'Gemini', pose:'' };
     if (!out.coach) throw new Error('empty');
     lastAiAt = Date.now();
-    setCoach(out.coach, 'Gemini · ' + (out.meta || ''), true);
+    const okNow = /صوّر|تمام|كويس|ممتاز|جاهز/.test(out.coach || '') && !/مش|مت|لسه|استنى/.test(out.coach || '');
+    setCoach(out.coach, 'Gemini · ' + (out.meta || ''), true, okNow);
     if (out.pose) $('#coachPose').textContent = (poseName ? 'البوز: ' : 'اقتراح بوز: ') + out.pose;
     else $('#coachPose').textContent = '';
   } catch (err){
@@ -725,7 +778,7 @@ async function askAI(){
     $('#coachPose').textContent = '';
     const a = S.lastAnalysis || analyse();
     const c = coachLocal(a);
-    setCoach(c.line, c.meta + ' · الموديل مش راد، تحليل محلي', false);
+    setCoach(c.line, c.meta + ' · الموديل مش راد، تحليل محلي', false, c.ok);
     console.warn('AI fallback:', err.message);
   } finally { aiBusy = false; }
 }
@@ -843,10 +896,9 @@ async function renderFull(){
   const isPhoto = S.photoMode && S.photoImg;
   const vw = isPhoto ? S.photoImg.width : video.videoWidth;
   const vh = isPhoto ? S.photoImg.height : video.videoHeight;
-  const z = S.zoomHw ? 1 : S.zoom;
   let sw = vw, sh = vh, sx = 0, sy = 0;
-  if (!isPhoto){ const r = srcRect(vw, vh, z); sw = r.sw; sh = r.sh; sx = r.sx; sy = r.sy; }
-  const cap = 3000;
+  if (!isPhoto){ const r = previewCrop(vw, vh); sw = r.sw; sh = r.sh; sx = r.sx; sy = r.sy; }
+  const cap = 4096;
   const k = Math.min(1, cap / Math.max(sw, sh));
   const w = Math.round(sw * k), h = Math.round(sh * k);
   const c = document.createElement('canvas'); c.width = w; c.height = h;
@@ -929,11 +981,12 @@ function loadPhoto(file){
     $('#start').style.display = 'none';
     $('#shutter').disabled = false;
     $('#modeLabel').textContent = 'صورة من المعرض';
+    applyMirror();
     sizeStage();
     drawPhotoStage();
     const a = analyse();
     const c = coachLocal(a);
-    setCoach(c.line, c.meta, false);
+    setCoach(c.line, c.meta, false, c.ok);
     startLoops();
     toast('الصورة اتفتحت. غيّر اللوك أو نزّلها.');
   };
@@ -944,13 +997,16 @@ function loadPhoto(file){
 function drawPhotoStage(){
   if (!S.photoImg) return;
   const cw = stage.width, ch = stage.height;
-  sctx.clearRect(0, 0, cw, ch);
+  const off = document.createElement('canvas'); off.width = cw; off.height = ch;
+  const ox = off.getContext('2d', { willReadFrequently:true });
   const s = Math.max(cw / S.photoImg.width, ch / S.photoImg.height);
   const dw = S.photoImg.width * s, dh = S.photoImg.height * s;
-  sctx.drawImage(S.photoImg, (cw - dw) / 2, (ch - dh) / 2, dw, dh);
-  const img = sctx.getImageData(0, 0, cw, ch);
+  ox.drawImage(S.photoImg, (cw - dw) / 2, (ch - dh) / 2, dw, dh);
+  const img = ox.getImageData(0, 0, cw, ch);
   applyLook(img.data, S.look);
-  sctx.putImageData(img, 0, 0);
+  ox.putImageData(img, 0, 0);
+  sctx.clearRect(0, 0, cw, ch);
+  sctx.drawImage(off, 0, 0);
 }
 
 /* ------------------------------------------------------------------- ui */
@@ -965,6 +1021,7 @@ function buildChips(){
       S.look = l.id;
       [...lookRow.children].forEach(c => c.classList.toggle('sel', c.dataset.look === l.id));
       if (S.photoMode) drawPhotoStage();
+      else applyMirror();
     });
     lookRow.appendChild(b);
   });
